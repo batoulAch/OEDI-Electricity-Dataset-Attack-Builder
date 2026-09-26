@@ -600,8 +600,6 @@ class AttackInjector:
 
         processed_chunks = []
         active_attacks = [t for t, active in selected_attacks.items() if active]
-        active_1_to_8 = [t for t in active_attacks if t != 'Type 9: Inflation attack']
-        type9_active = ('Type 9: Inflation attack' in active_attacks)
 
         for idx, bldg_id in enumerate(bldg_ids):
             if (idx + 1) % 10 == 0 or idx == 0 or idx == num_buildings - 1:
@@ -615,19 +613,11 @@ class AttackInjector:
                 num_blocks = int(np.ceil(n_rows / block_size))
                 blocks_to_attack = []  # list of tuples (block_index, attack_type)
 
-                if bldg_id in attacked_set and len(active_1_to_8) > 0:
-                    # Malicious consumer: attack all blocks using Type 1-8
+                if bldg_id in attacked_set and len(active_attacks) > 0:
+                    # Malicious consumer: attack blocks using selected active attacks
                     for b in range(num_blocks):
-                        atk_type = np.random.choice(active_1_to_8)
+                        atk_type = np.random.choice(active_attacks)
                         blocks_to_attack.append((b, atk_type))
-                elif type9_active:
-                    # Non-malicious consumer (or malicious with only Type 9 selected):
-                    # apply Type 9 to a percentage of days/samples (i.e. attacked_pct% of blocks)
-                    num_blocks_to_attack = int(np.ceil((attacked_pct / 100.0) * num_blocks))
-                    if num_blocks_to_attack > 0:
-                        chosen_blocks = np.random.choice(np.arange(num_blocks), size=num_blocks_to_attack, replace=False)
-                        for b in chosen_blocks:
-                            blocks_to_attack.append((b, 'Type 9: Inflation attack'))
 
                 for b, attack_type in blocks_to_attack:
                     block_start = b * block_size
@@ -644,8 +634,11 @@ class AttackInjector:
                         normal_values = bldg_df.iloc[t_s:t_e]['elec_kwh'].values
                         attacked_values = normal_values.copy()
 
-                        if attack_type == 'Type 1: Fixed-ratio reduction':
+                        if attack_type == 'Type 1A: Multiplicative reduction':
                             ratio = params.get('ratio', 0.7)
+                            attacked_values = normal_values * ratio
+                        elif attack_type == 'Type 1B: Multiplicative inflation':
+                            ratio = params.get('ratio', 1.2)
                             attacked_values = normal_values * ratio
                         elif attack_type == 'Type 2: Threshold capping':
                             pct = params.get('percentile', 80)
@@ -655,13 +648,31 @@ class AttackInjector:
                             kwh = params.get('kwh', 2.0)
                             attacked_values = np.maximum(0, normal_values - kwh)
                         elif attack_type == 'Type 4: Time-varying reduction':
-                            hours_of_day = bldg_df.iloc[t_s:t_e]['timestamp'].dt.hour.values
-                            gamma = 0.5 + 0.2 * np.sin(2 * np.pi * hours_of_day / 24.0)
+                            hours_of_day = pd.to_datetime(bldg_df.iloc[t_s:t_e]['timestamp']).dt.hour.values
+                            base_val = params.get('base', 0.18)
+                            amp_val = params.get('amp', 0.08)
+                            gamma = base_val + amp_val * np.sin(2 * np.pi * hours_of_day / 24.0)
                             attacked_values = normal_values * (1.0 - gamma)
                         elif attack_type == 'Type 5: Scaled-average replacement':
-                            alpha = params.get('alpha', 0.5)
-                            mean_val = bldg_df['elec_kwh'].mean()
-                            attacked_values = np.ones_like(normal_values) * (alpha * mean_val)
+                            alpha_min = params.get('alpha_min', 0.74)
+                            alpha_max = params.get('alpha_max', 1.0)
+                            # Causal baseline mean: historical load preceding attack window to avoid future lookahead
+                            if t_s > 0:
+                                hist_slice = bldg_df.iloc[max(0, t_s - 168):t_s]['elec_kwh']
+                                mean_val = hist_slice.mean() if (len(hist_slice) > 0 and hist_slice.mean() > 0) else bldg_df['elec_kwh'].mean()
+                            else:
+                                mean_val = bldg_df['elec_kwh'].mean()
+
+                            n_win = len(normal_values)
+                            if n_win <= 1:
+                                attacked_values = np.ones_like(normal_values) * (alpha_min * mean_val)
+                            else:
+                                t_steps = np.linspace(0, 2 * np.pi, n_win, endpoint=False)
+                                mid = (alpha_max + alpha_min) / 2.0
+                                amp = (alpha_max - alpha_min) / 2.0
+                                alpha_t = mid + amp * np.sin(t_steps - np.pi / 4.0)
+                                alpha_t = np.clip(alpha_t, alpha_min, alpha_max)
+                                attacked_values = alpha_t * mean_val
                         elif attack_type == 'Type 6: Zero-injection window':
                             attacked_values = np.zeros_like(normal_values)
                         elif attack_type == 'Type 7: Mean-consumption injection':
@@ -669,9 +680,6 @@ class AttackInjector:
                             attacked_values = np.ones_like(normal_values) * mean_val
                         elif attack_type == 'Type 8: Time-reversal / replay':
                             attacked_values = normal_values[::-1]
-                        elif attack_type == 'Type 9: Inflation attack':
-                            ratio = params.get('ratio', 1.3)
-                            attacked_values = normal_values * ratio
 
                         bldg_df.iloc[t_s:t_e, bldg_df.columns.get_loc('elec_kwh')] = attacked_values
                         bldg_df.iloc[t_s:t_e, bldg_df.columns.get_loc('label')] = 'fraud'
@@ -1008,14 +1016,23 @@ class OEDIDatasetGUI:
 
         self.attack_selection = {}
 
-        # 1. Type 1
-        t1_frame = ttk.Frame(scrollable_frame_att, padding=5)
-        t1_frame.pack(fill='x', anchor='w')
-        self.attack_selection['Type 1: Fixed-ratio reduction'] = tk.BooleanVar(value=True)
-        ttk.Checkbutton(t1_frame, text="Type 1: Fixed-ratio reduction", variable=self.attack_selection['Type 1: Fixed-ratio reduction']).grid(row=0, column=0, sticky='w')
-        ttk.Label(t1_frame, text="Ratio (0-1):").grid(row=1, column=0, sticky='e', padx=15)
-        self.t1_ratio_var = tk.DoubleVar(value=0.7)
-        ttk.Entry(t1_frame, textvariable=self.t1_ratio_var, width=8).grid(row=1, column=1, sticky='w')
+        # 1. Type 1A: Multiplicative reduction
+        t1a_frame = ttk.Frame(scrollable_frame_att, padding=5)
+        t1a_frame.pack(fill='x', anchor='w')
+        self.attack_selection['Type 1A: Multiplicative reduction'] = tk.BooleanVar(value=True)
+        ttk.Checkbutton(t1a_frame, text="Type 1A: Multiplicative reduction", variable=self.attack_selection['Type 1A: Multiplicative reduction']).grid(row=0, column=0, sticky='w')
+        ttk.Label(t1a_frame, text="Ratio (alpha < 1):").grid(row=1, column=0, sticky='e', padx=15)
+        self.t1a_ratio_var = tk.DoubleVar(value=0.7)
+        ttk.Entry(t1a_frame, textvariable=self.t1a_ratio_var, width=8).grid(row=1, column=1, sticky='w')
+
+        # 2. Type 1B: Multiplicative inflation
+        t1b_frame = ttk.Frame(scrollable_frame_att, padding=5)
+        t1b_frame.pack(fill='x', anchor='w')
+        self.attack_selection['Type 1B: Multiplicative inflation'] = tk.BooleanVar(value=True)
+        ttk.Checkbutton(t1b_frame, text="Type 1B: Multiplicative inflation", variable=self.attack_selection['Type 1B: Multiplicative inflation']).grid(row=0, column=0, sticky='w')
+        ttk.Label(t1b_frame, text="Ratio (alpha > 1):").grid(row=1, column=0, sticky='e', padx=15)
+        self.t1b_ratio_var = tk.DoubleVar(value=1.2)
+        ttk.Entry(t1b_frame, textvariable=self.t1b_ratio_var, width=8).grid(row=1, column=1, sticky='w')
 
         # 2. Type 2
         t2_frame = ttk.Frame(scrollable_frame_att, padding=5)
@@ -1039,17 +1056,27 @@ class OEDIDatasetGUI:
         t4_frame = ttk.Frame(scrollable_frame_att, padding=5)
         t4_frame.pack(fill='x', anchor='w')
         self.attack_selection['Type 4: Time-varying reduction'] = tk.BooleanVar(value=True)
-        ttk.Checkbutton(t4_frame, text="Type 4: Time-varying reduction", variable=self.attack_selection['Type 4: Time-varying reduction']).grid(row=0, column=0, sticky='w')
-        ttk.Label(t4_frame, text="(Sinusoidal model base 50% amp 20%)", font=('Segoe UI', 9, 'italic')).grid(row=1, column=0, columnspan=2, sticky='w', padx=15)
+        ttk.Checkbutton(t4_frame, text="Type 4: Time-varying reduction", variable=self.attack_selection['Type 4: Time-varying reduction']).grid(row=0, column=0, columnspan=4, sticky='w')
+        ttk.Label(t4_frame, text="Base factor:").grid(row=1, column=0, sticky='e', padx=10)
+        self.t4_base_var = tk.DoubleVar(value=0.18)
+        ttk.Entry(t4_frame, textvariable=self.t4_base_var, width=6).grid(row=1, column=1, sticky='w')
+        ttk.Label(t4_frame, text="Amp factor:").grid(row=1, column=2, sticky='e', padx=10)
+        self.t4_amp_var = tk.DoubleVar(value=0.08)
+        ttk.Entry(t4_frame, textvariable=self.t4_amp_var, width=6).grid(row=1, column=3, sticky='w')
+        ttk.Label(t4_frame, text="(Calibrated diurnal reduction: 10% to 26%)", font=('Segoe UI', 8, 'italic')).grid(row=2, column=0, columnspan=4, sticky='w', padx=15)
 
         # 5. Type 5
         t5_frame = ttk.Frame(scrollable_frame_att, padding=5)
         t5_frame.pack(fill='x', anchor='w')
         self.attack_selection['Type 5: Scaled-average replacement'] = tk.BooleanVar(value=True)
-        ttk.Checkbutton(t5_frame, text="Type 5: Scaled-average replacement", variable=self.attack_selection['Type 5: Scaled-average replacement']).grid(row=0, column=0, sticky='w')
-        ttk.Label(t5_frame, text="Alpha:").grid(row=1, column=0, sticky='e', padx=15)
-        self.t5_alpha_var = tk.DoubleVar(value=0.5)
-        ttk.Entry(t5_frame, textvariable=self.t5_alpha_var, width=8).grid(row=1, column=1, sticky='w')
+        ttk.Checkbutton(t5_frame, text="Type 5: Scaled-average replacement", variable=self.attack_selection['Type 5: Scaled-average replacement']).grid(row=0, column=0, columnspan=4, sticky='w')
+        ttk.Label(t5_frame, text="Alpha Min:").grid(row=1, column=0, sticky='e', padx=10)
+        self.t5_alpha_min_var = tk.DoubleVar(value=0.74)
+        ttk.Entry(t5_frame, textvariable=self.t5_alpha_min_var, width=6).grid(row=1, column=1, sticky='w')
+        ttk.Label(t5_frame, text="Alpha Max:").grid(row=1, column=2, sticky='e', padx=10)
+        self.t5_alpha_max_var = tk.DoubleVar(value=1.0)
+        ttk.Entry(t5_frame, textvariable=self.t5_alpha_max_var, width=6).grid(row=1, column=3, sticky='w')
+        ttk.Label(t5_frame, text="(Dynamic sinusoidal scaling strictly bounded in [0.74, 1.0] * mean)", font=('Segoe UI', 8, 'italic')).grid(row=2, column=0, columnspan=4, sticky='w', padx=15)
 
         # 6. Type 6
         t6_frame = ttk.Frame(scrollable_frame_att, padding=5)
@@ -1069,14 +1096,7 @@ class OEDIDatasetGUI:
         self.attack_selection['Type 8: Time-reversal / replay'] = tk.BooleanVar(value=True)
         ttk.Checkbutton(t8_frame, text="Type 8: Time-reversal / replay", variable=self.attack_selection['Type 8: Time-reversal / replay']).grid(row=0, column=0, sticky='w')
 
-        # 9. Type 9
-        t9_frame = ttk.Frame(scrollable_frame_att, padding=5)
-        t9_frame.pack(fill='x', anchor='w')
-        self.attack_selection['Type 9: Inflation attack'] = tk.BooleanVar(value=True)
-        ttk.Checkbutton(t9_frame, text="Type 9: Inflation attack", variable=self.attack_selection['Type 9: Inflation attack']).grid(row=0, column=0, sticky='w')
-        ttk.Label(t9_frame, text="Inflation Ratio (>1.0):").grid(row=1, column=0, sticky='e', padx=15)
-        self.t9_ratio_var = tk.DoubleVar(value=1.3)
-        ttk.Entry(t9_frame, textvariable=self.t9_ratio_var, width=8).grid(row=1, column=1, sticky='w')
+
 
     # -------------------------------------------------------------
     # TAB 3: STATS REPORT WIDGETS
@@ -1243,15 +1263,15 @@ class OEDIDatasetGUI:
             return
 
         attack_params = {
-            'Type 1: Fixed-ratio reduction': {'ratio': self.t1_ratio_var.get()},
+            'Type 1A: Multiplicative reduction': {'ratio': self.t1a_ratio_var.get()},
+            'Type 1B: Multiplicative inflation': {'ratio': self.t1b_ratio_var.get()},
             'Type 2: Threshold capping': {'percentile': self.t2_pct_var.get()},
             'Type 3: Constant subtraction': {'kwh': self.t3_kwh_var.get()},
-            'Type 4: Time-varying reduction': {},
-            'Type 5: Scaled-average replacement': {'alpha': self.t5_alpha_var.get()},
+            'Type 4: Time-varying reduction': {'base': self.t4_base_var.get(), 'amp': self.t4_amp_var.get()},
+            'Type 5: Scaled-average replacement': {'alpha_min': self.t5_alpha_min_var.get(), 'alpha_max': self.t5_alpha_max_var.get()},
             'Type 6: Zero-injection window': {},
             'Type 7: Mean-consumption injection': {},
-            'Type 8: Time-reversal / replay': {},
-            'Type 9: Inflation attack': {'ratio': self.t9_ratio_var.get()}
+            'Type 8: Time-reversal / replay': {}
         }
 
         self.btn_apply_attacks.config(state='disabled')
@@ -1523,20 +1543,23 @@ def run_cli_tests():
 
     print("\n[STEP 3] Running attack injection on the merged test dataset...")
     selected_attacks = {
-        'Type 1: Fixed-ratio reduction': True,
+        'Type 1A: Multiplicative reduction': True,
+        'Type 1B: Multiplicative inflation': True,
         'Type 2: Threshold capping': False,
         'Type 3: Constant subtraction': True,
-        'Type 4: Time-varying reduction': False,
-        'Type 5: Scaled-average replacement': False,
+        'Type 4: Time-varying reduction': True,
+        'Type 5: Scaled-average replacement': True,
         'Type 6: Zero-injection window': False,
         'Type 7: Mean-consumption injection': False,
-        'Type 8: Time-reversal / replay': False,
-        'Type 9: Inflation attack': False
+        'Type 8: Time-reversal / replay': False
     }
     
     attack_params = {
-        'Type 1: Fixed-ratio reduction': {'ratio': 0.65},
-        'Type 3: Constant subtraction': {'kwh': 1.5}
+        'Type 1A: Multiplicative reduction': {'ratio': 0.7},
+        'Type 1B: Multiplicative inflation': {'ratio': 1.2},
+        'Type 3: Constant subtraction': {'kwh': 1.5},
+        'Type 4: Time-varying reduction': {'base': 0.18, 'amp': 0.08},
+        'Type 5: Scaled-average replacement': {'alpha_min': 0.74, 'alpha_max': 1.0}
     }
 
     def log_attack_handler(txt):
