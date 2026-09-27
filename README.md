@@ -169,11 +169,11 @@ Users who require additional regions or datasets can download them from the offi
 
 ## Ethics, Data, and Citation
 
-This software is intended for research and educational use. The Dataset Builder can be used for a wide range of electricity-consumption applications by simplifying the preparation, integration, and selection of OEDI consumption, weather, temporal, geographic, and building data. The Attack Injection module is intended for research on synthetic electricity-consumption integrity attacks and operates only on offline datasets; it does not provide access to operational smart meters or AMI infrastructure.
+This software is intended for research and educational use. The Dataset Builder can be used for a wide range of electricity consumption applications by simplifying the preparation, integration, and selection of OEDI consumption, weather, temporal, geographic, and building data. The Attack Injection module is intended for research on synthetic electricity consumption integrity attacks and operates only on offline datasets; it does not provide access to operational smart meters or AMI infrastructure.
 
 The datasets used by this framework are provided by the Open Energy Data Initiative (OEDI) and remain subject to the original OEDI terms and licenses. Users of these datasets should appropriately cite the corresponding OEDI data source.
 
-The software and dataset-preparation framework were developed by the authors of this work. If this framework is used to prepare datasets or generate synthetic attacks for research, please cite:
+The software and dataset preparation framework were developed by the authors of this work. If this framework is used to prepare datasets or generate synthetic attacks for research, please cite:
 
 B. Achaal, M. Adda, M. Berger, and A. Awde,
 “Consumption Data Integrity Attacks in AMI: Taxonomy, Modeling, Evaluation, Challenges, and Future Research Directions,” under review.
