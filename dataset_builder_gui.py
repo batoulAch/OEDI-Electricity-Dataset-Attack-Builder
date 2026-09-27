@@ -23,6 +23,7 @@ WEATHER_COLS_MAP = {
 
 CORE_COMSTOCK_MAP = {
     'in.state_name': 'in_state_name',
+    'in.state': 'in_state_name',
     'in.county_name': 'in_county_name',
     'in.comstock_building_type': 'in_building_type',
     'in.comstock_building_type_group': 'in_sector',
@@ -182,7 +183,10 @@ class DatasetPipeline:
                 'climate_zone_building_america', 'climate_zone_ashrae_2006'
             ]
 
-        # 5. ComStock raw columns (excluding core ones)
+        # Reserved names to exclude from raw custom columns
+        base_reserved = {'bldg_id', 'county_id', 'timestamp', 'elec_kwh'}
+
+        # 5. ComStock raw columns (excluding core ones and base reserved)
         comstock_cols = []
         comstock_meta_dir = os.path.join(base_folder, "comstock", "metadata", "basic", "csv")
         if os.path.exists(comstock_meta_dir):
@@ -196,8 +200,8 @@ class DatasetPipeline:
                             nan_rates = df_com.isna().mean()
                             valid_com = nan_rates[nan_rates <= 0.5].index.tolist()
                             
-                            core_raw = set(CORE_COMSTOCK_MAP.keys())
-                            comstock_cols = [c for c in valid_com if c not in core_raw and c != 'bldg_id']
+                            core_raw = set(CORE_COMSTOCK_MAP.keys()) | set(CORE_COMSTOCK_MAP.values()) | base_reserved
+                            comstock_cols = [c for c in valid_com if c not in core_raw]
                             found = True
                             break
                         except Exception:
@@ -205,7 +209,7 @@ class DatasetPipeline:
                 if found:
                     break
 
-        # 6. ResStock raw columns (excluding core ones)
+        # 6. ResStock raw columns (excluding core ones and base reserved)
         resstock_cols = []
         resstock_meta_dir = os.path.join(base_folder, "resstock", "metadata", "by_state", "full", "parquet")
         if os.path.exists(resstock_meta_dir):
@@ -219,8 +223,8 @@ class DatasetPipeline:
                             nan_rates = df_res.isna().mean()
                             valid_res = nan_rates[nan_rates <= 0.5].index.tolist()
                             
-                            core_raw = set(CORE_RESSTOCK_MAP.keys())
-                            resstock_cols = [c for c in valid_res if c not in core_raw and c != 'bldg_id' and c != 'county_id']
+                            core_raw = set(CORE_RESSTOCK_MAP.keys()) | set(CORE_RESSTOCK_MAP.values()) | base_reserved
+                            resstock_cols = [c for c in valid_res if c not in core_raw]
                             found = True
                             break
                         except Exception:
@@ -228,10 +232,13 @@ class DatasetPipeline:
                 if found:
                     break
 
-        # Sort columns alphabetically
-        comstock_cols.sort()
-        resstock_cols.sort()
-        geo_cols.sort()
+        # Deduplicate and sort columns
+        weather_cols = list(dict.fromkeys(weather_cols))
+        temporal_cols = list(dict.fromkeys(temporal_cols))
+        geo_cols = sorted(list(dict.fromkeys(geo_cols)))
+        core_cols = list(dict.fromkeys(core_cols))
+        comstock_cols = sorted(list(dict.fromkeys(comstock_cols)))
+        resstock_cols = sorted(list(dict.fromkeys(resstock_cols)))
 
         return {
             'states': states,
@@ -246,9 +253,77 @@ class DatasetPipeline:
         }
 
     @staticmethod
+    def resolve_feature_mapping(selected_features):
+        """
+        Resolves each (category, feat_name) to a unique, disambiguated output column name.
+        Guarantees NO duplicate column names between temporal, weather, geo, core, and raw metadata.
+        Returns:
+            col_mapping: dict mapping (category, feat_name) -> unique_col_name
+            cols_to_keep: ordered list of unique column names
+        """
+        obligatory = ['bldg_id', 'timestamp', 'elec_kwh']
+        col_mapping = {}
+        assigned_cols = set(obligatory)
+        cols_to_keep = list(obligatory)
+
+        # 1. Temporal features
+        for feat in selected_features.get('Temporal', []):
+            col_mapping[('Temporal', feat)] = feat
+            if feat not in assigned_cols:
+                cols_to_keep.append(feat)
+                assigned_cols.add(feat)
+
+        # 2. Weather features
+        for feat in selected_features.get('Weather', []):
+            col_mapping[('Weather', feat)] = feat
+            if feat not in assigned_cols:
+                cols_to_keep.append(feat)
+                assigned_cols.add(feat)
+
+        # 3. Geographic / Climate features
+        for feat in selected_features.get('Geographic / Climate', []):
+            out_name = f"geo_{feat}" if feat in assigned_cols else feat
+            col_mapping[('Geographic / Climate', feat)] = out_name
+            if out_name not in assigned_cols:
+                cols_to_keep.append(out_name)
+                assigned_cols.add(out_name)
+
+        # 4. Building Metadata (Core)
+        for feat in selected_features.get('Building Metadata (Core)', []):
+            out_name = f"core_{feat}" if feat in assigned_cols else feat
+            col_mapping[('Building Metadata (Core)', feat)] = out_name
+            if out_name not in assigned_cols:
+                cols_to_keep.append(out_name)
+                assigned_cols.add(out_name)
+
+        # 5. ComStock Metadata (Raw)
+        for feat in selected_features.get('ComStock Metadata (Raw)', []):
+            out_name = f"com_{feat}" if feat in assigned_cols else feat
+            col_mapping[('ComStock Metadata (Raw)', feat)] = out_name
+            if out_name not in assigned_cols:
+                cols_to_keep.append(out_name)
+                assigned_cols.add(out_name)
+
+        # 6. ResStock Metadata (Raw)
+        for feat in selected_features.get('ResStock Metadata (Raw)', []):
+            # If ComStock raw also selected this exact feature without collision, they share the unified column
+            if ('ComStock Metadata (Raw)', feat) in col_mapping and col_mapping[('ComStock Metadata (Raw)', feat)] == feat:
+                out_name = feat
+            elif feat in assigned_cols:
+                out_name = f"res_{feat}"
+            else:
+                out_name = feat
+            col_mapping[('ResStock Metadata (Raw)', feat)] = out_name
+            if out_name not in assigned_cols:
+                cols_to_keep.append(out_name)
+                assigned_cols.add(out_name)
+
+        return col_mapping, cols_to_keep
+
+    @staticmethod
     def build_dataset(base_folder, states, include_com, include_res, selected_features, 
                       output_path, output_format, log_callback, progress_callback, limit_buildings=None, sample_fraction=1.0):
-        """Runs the dataset building pipeline."""
+        """Runs the dataset building pipeline with automatic column name disambiguation."""
         log_callback("Starting Dataset Build...")
         log_callback(f"Base Folder: {base_folder}")
         log_callback(f"States Selected: {states}")
@@ -261,17 +336,11 @@ class DatasetPipeline:
         weather_dir = os.path.join(base_folder, "weather")
         geo_file_path = os.path.join(base_folder, "geo", "spatial_tract_lookup_table_publish_v8 1.csv")
 
-        # Flat list of all selected columns to construct
+        # Obligatory base columns
         obligatory = ['bldg_id', 'timestamp', 'elec_kwh']
-        cols_to_keep = list(obligatory)
-        
-        # Flatten all checked features into a list of output columns
-        all_selected_feats = []
-        for cat, list_of_feats in selected_features.items():
-            for feat in list_of_feats:
-                all_selected_feats.append(feat)
-                if feat not in cols_to_keep:
-                    cols_to_keep.append(feat)
+
+        # Disambiguate all selected features and resolve target column names
+        col_mapping, cols_to_keep = DatasetPipeline.resolve_feature_mapping(selected_features)
 
         # Append compatibility NaN columns
         for comp_col in COMPATIBILITY_COLS:
@@ -335,10 +404,10 @@ class DatasetPipeline:
         
         # Load raw core features
         for clean_name, raw_name in [(v, k) for k, v in CORE_COMSTOCK_MAP.items()]:
-            if clean_name in cols_to_keep:
+            if ('Building Metadata (Core)', clean_name) in col_mapping:
                 comstock_load_cols.add(raw_name)
         for clean_name, raw_name in [(v, k) for k, v in CORE_RESSTOCK_MAP.items()]:
-            if clean_name in cols_to_keep:
+            if ('Building Metadata (Core)', clean_name) in col_mapping:
                 resstock_load_cols.add(raw_name)
 
         # Load raw custom features
@@ -430,12 +499,17 @@ class DatasetPipeline:
                 hourly_df = ts_df.groupby(['bldg_id', 'timestamp'], as_index=False)[cons_col].sum()
                 hourly_df = hourly_df.rename(columns={cons_col: 'elec_kwh'})
 
-                # Add Temporal columns
-                hourly_df['hour'] = hourly_df['timestamp'].dt.hour
-                hourly_df['day_of_week'] = hourly_df['timestamp'].dt.dayofweek
-                hourly_df['month'] = hourly_df['timestamp'].dt.month
-                hourly_df['is_weekend'] = hourly_df['timestamp'].dt.dayofweek.isin([5, 6]).astype(int)
-                hourly_df['day_of_month'] = hourly_df['timestamp'].dt.day
+                # Add ONLY selected Temporal columns using col_mapping
+                if ('Temporal', 'hour') in col_mapping:
+                    hourly_df[col_mapping[('Temporal', 'hour')]] = hourly_df['timestamp'].dt.hour
+                if ('Temporal', 'day_of_week') in col_mapping:
+                    hourly_df[col_mapping[('Temporal', 'day_of_week')]] = hourly_df['timestamp'].dt.dayofweek
+                if ('Temporal', 'month') in col_mapping:
+                    hourly_df[col_mapping[('Temporal', 'month')]] = hourly_df['timestamp'].dt.month
+                if ('Temporal', 'is_weekend') in col_mapping:
+                    hourly_df[col_mapping[('Temporal', 'is_weekend')]] = hourly_df['timestamp'].dt.dayofweek.isin([5, 6]).astype(int)
+                if ('Temporal', 'day_of_month') in col_mapping:
+                    hourly_df[col_mapping[('Temporal', 'day_of_month')]] = hourly_df['timestamp'].dt.day
 
                 # Retrieve metadata row
                 meta_df = metadata_cache.get((state, sector))
@@ -445,7 +519,7 @@ class DatasetPipeline:
                     meta_row = meta_df.loc[bldg_id]
                     county_id = meta_row.get('county_id')
 
-                # Join weather data
+                # Join weather data using .map to avoid duplicate column suffixes (_x, _y)
                 if county_id and weather_cols_selected:
                     if county_id not in weather_cache:
                         w_file = os.path.join(weather_dir, f"{county_id}_2018.csv")
@@ -454,7 +528,6 @@ class DatasetPipeline:
                                 w_df = pd.read_csv(w_file)
                                 w_df['date_time'] = pd.to_datetime(w_df['date_time'])
                                 w_df = clean_weather_columns(w_df)
-                                # Load only weather_cols_selected
                                 w_cols = ['date_time'] + [c for c in weather_cols_selected if c in w_df.columns]
                                 weather_cache[county_id] = w_df[w_cols].set_index('date_time')
                             except Exception as e:
@@ -463,55 +536,86 @@ class DatasetPipeline:
                         else:
                             weather_cache[county_id] = None
 
-                    w_df = weather_cache[county_id]
+                    w_df = weather_cache.get(county_id)
                     if w_df is not None:
-                        hourly_df = hourly_df.merge(w_df, left_on='timestamp', right_index=True, how='left')
+                        for w_feat in weather_cols_selected:
+                            out_col = col_mapping.get(('Weather', w_feat), w_feat)
+                            if w_feat in w_df.columns:
+                                hourly_df[out_col] = hourly_df['timestamp'].map(w_df[w_feat])
+                            else:
+                                hourly_df[out_col] = np.nan
+                    else:
+                        for w_feat in weather_cols_selected:
+                            out_col = col_mapping.get(('Weather', w_feat), w_feat)
+                            hourly_df[out_col] = np.nan
+                else:
+                    for w_feat in weather_cols_selected:
+                        out_col = col_mapping.get(('Weather', w_feat), w_feat)
+                        hourly_df[out_col] = np.nan
 
-                # Assign Metadata features
+                # Assign Metadata features using resolved column mapping
                 row_data = {}
                 if meta_row is not None:
                     # 1. Fill core metadata features
                     core_map = CORE_COMSTOCK_MAP if sector == 'Commercial' else CORE_RESSTOCK_MAP
                     for core_clean_name, raw_name in [(v, k) for k, v in core_map.items()]:
-                        if core_clean_name in cols_to_keep:
+                        if ('Building Metadata (Core)', core_clean_name) in col_mapping:
+                            out_col = col_mapping[('Building Metadata (Core)', core_clean_name)]
                             if raw_name in meta_row:
-                                row_data[core_clean_name] = meta_row[raw_name]
+                                row_data[out_col] = meta_row[raw_name]
                             elif core_clean_name == 'in_sector':
-                                row_data[core_clean_name] = sector
+                                row_data[out_col] = sector
                             else:
-                                row_data[core_clean_name] = np.nan
+                                row_data[out_col] = np.nan
 
                     # 2. Fill raw ComStock columns
                     if sector == 'Commercial':
                         for feat in selected_features.get('ComStock Metadata (Raw)', []):
-                            row_data[feat] = meta_row[feat] if feat in meta_row else np.nan
+                            out_col = col_mapping[('ComStock Metadata (Raw)', feat)]
+                            row_data[out_col] = meta_row[feat] if feat in meta_row else np.nan
+                    else:
+                        for feat in selected_features.get('ComStock Metadata (Raw)', []):
+                            out_col = col_mapping[('ComStock Metadata (Raw)', feat)]
+                            if out_col not in row_data:
+                                row_data[out_col] = np.nan
+
+                    # 3. Fill raw ResStock columns
+                    if sector == 'Residential':
                         for feat in selected_features.get('ResStock Metadata (Raw)', []):
-                            row_data[feat] = np.nan
+                            out_col = col_mapping[('ResStock Metadata (Raw)', feat)]
+                            row_data[out_col] = meta_row[feat] if feat in meta_row else np.nan
                     else:
                         for feat in selected_features.get('ResStock Metadata (Raw)', []):
-                            row_data[feat] = meta_row[feat] if feat in meta_row else np.nan
-                        for feat in selected_features.get('ComStock Metadata (Raw)', []):
-                            row_data[feat] = np.nan
+                            out_col = col_mapping[('ResStock Metadata (Raw)', feat)]
+                            if out_col not in row_data:
+                                row_data[out_col] = np.nan
 
-                    # 3. Fill Geographic columns
+                    # 4. Fill Geographic columns
                     for feat in selected_features.get('Geographic / Climate', []):
+                        out_col = col_mapping[('Geographic / Climate', feat)]
                         if geo_df is not None and county_id:
                             county_geo = geo_df[geo_df['nhgis_county_gisjoin'] == county_id]
                             if not county_geo.empty and feat in county_geo.columns:
-                                row_data[feat] = county_geo.iloc[0][feat]
+                                row_data[out_col] = county_geo.iloc[0][feat]
                             else:
-                                row_data[feat] = np.nan
+                                row_data[out_col] = np.nan
                         else:
-                            row_data[feat] = np.nan
+                            row_data[out_col] = np.nan
                 else:
-                    # Fallback empty metadata
-                    for feat in cols_to_keep:
-                        if feat not in obligatory:
-                            row_data[feat] = sector if feat == 'in_sector' else np.nan
+                    # Fallback empty metadata for all metadata columns in cols_to_keep
+                    for out_col in cols_to_keep:
+                        if out_col not in obligatory and out_col not in hourly_df.columns:
+                            row_data[out_col] = sector if out_col in ['in_sector', 'core_in_sector'] else np.nan
 
-                # Write dictionary back to DataFrame using concat to avoid fragmentation
-                new_cols_df = pd.DataFrame({k: [v]*len(hourly_df) for k, v in row_data.items()}, index=hourly_df.index)
-                hourly_df = pd.concat([hourly_df, new_cols_df], axis=1)
+                # Write dictionary back to DataFrame safely without creating duplicate columns
+                if row_data:
+                    non_existing_keys = {k: [v]*len(hourly_df) for k, v in row_data.items() if k not in hourly_df.columns}
+                    if non_existing_keys:
+                        new_cols_df = pd.DataFrame(non_existing_keys, index=hourly_df.index)
+                        hourly_df = pd.concat([hourly_df, new_cols_df], axis=1)
+                    for k, v in row_data.items():
+                        if k in hourly_df.columns and k not in obligatory:
+                            hourly_df[k] = v
 
                 # Append compatibility NaN columns
                 for comp_col in COMPATIBILITY_COLS:
@@ -543,7 +647,12 @@ class DatasetPipeline:
                 final_df[col] = np.nan
                 final_cols.append(col)
 
+        # Deduplicate final column list and DataFrame columns
+        final_cols = list(dict.fromkeys(final_cols))
         final_df = final_df[final_cols]
+
+        if final_df.columns.duplicated().any():
+            final_df = final_df.loc[:, ~final_df.columns.duplicated()]
 
         # 8. Save
         if output_path:
@@ -573,8 +682,12 @@ class AttackInjector:
         if input_file.endswith(".parquet"):
             df = pd.read_parquet(input_file)
         else:
-            df = pd.read_csv(input_file)
+            df = pd.read_csv(input_file, low_memory=False)
             df['timestamp'] = pd.to_datetime(df['timestamp'])
+
+        # Guarantee unique column names
+        if df.columns.duplicated().any():
+            df = df.loc[:, ~df.columns.duplicated()]
 
         log_callback(f"Dataset shape: {df.shape}")
 
@@ -873,10 +986,12 @@ class OEDIDatasetGUI:
             self.create_select_all_header(cat_frame, sel_all_var, category)
 
             # Draw checkboxes (default checked to capture all valid columns)
+            seen_in_cat = set()
             for feat in features:
-                # Make sure bldg_id and N/A compatibility columns are skipped dynamically
-                if feat in ['bldg_id'] + COMPATIBILITY_COLS:
+                # Make sure obligatory columns, compatibility columns, and duplicates are skipped dynamically
+                if feat in ['bldg_id', 'timestamp', 'elec_kwh'] + COMPATIBILITY_COLS or feat in seen_in_cat:
                     continue
+                seen_in_cat.add(feat)
                 var = tk.BooleanVar(value=True)
                 chk = ttk.Checkbutton(cat_frame, text=feat, variable=var)
                 chk.pack(anchor='w', padx=15, pady=1)
@@ -1327,28 +1442,50 @@ class OEDIDatasetGUI:
 
         def run():
             try:
-                df = pd.read_csv(input_file)
+                df = pd.read_parquet(input_file) if input_file.endswith('.parquet') else pd.read_csv(input_file, low_memory=False)
+                if df.columns.duplicated().any():
+                    df = df.loc[:, ~df.columns.duplicated()]
+
                 total_rows = len(df)
-                total_bldgs = df['bldg_id'].nunique()
+                s_bldg = df['bldg_id'].iloc[:, 0] if isinstance(df['bldg_id'], pd.DataFrame) else df['bldg_id']
+                total_bldgs = s_bldg.nunique()
 
                 normal_rows = len(df[df['label'] == 'normal']) if 'label' in df.columns else 0
                 fraud_rows = len(df[df['label'] == 'fraud']) if 'label' in df.columns else 0
                 fraud_pct = (fraud_rows / total_rows * 100) if total_rows > 0 else 0
 
                 state_counts = []
-                if 'in_state_name' in df.columns:
-                    state_counts = df.groupby('in_state_name')['bldg_id'].nunique().reset_index().values.tolist()
+                state_col = None
+                for scol in ['in_state_name', 'state_name', 'com_state_name', 'res_state_name', 'geo_state_name', 'state']:
+                    if scol in df.columns:
+                        state_col = scol
+                        break
+
+                if state_col:
+                    s_state = df[state_col].iloc[:, 0] if isinstance(df[state_col], pd.DataFrame) else df[state_col]
+                    temp_df = pd.DataFrame({'state': s_state, 'bldg_id': s_bldg})
+                    state_counts = temp_df.groupby('state')['bldg_id'].nunique().reset_index().values.tolist()
                 
                 fraud_types = []
                 if 'fraud_type' in df.columns:
-                    ft_counts = df['fraud_type'].value_counts()
+                    s_ft = df['fraud_type'].iloc[:, 0] if isinstance(df['fraud_type'], pd.DataFrame) else df['fraud_type']
+                    ft_counts = s_ft.value_counts()
                     for ft, cnt in ft_counts.items():
                         pct = (cnt / total_rows * 100) if total_rows > 0 else 0
                         fraud_types.append([ft, cnt, f"{pct:.2f}%"])
 
                 building_types = []
-                if 'in_state_name' in df.columns and 'in_building_type' in df.columns:
-                    bt_counts = df.groupby(['in_state_name', 'in_building_type'])['bldg_id'].nunique().reset_index().values.tolist()
+                btype_col = None
+                for bcol in ['in_building_type', 'com_in_building_type', 'res_in_building_type', 'building_type']:
+                    if bcol in df.columns:
+                        btype_col = bcol
+                        break
+
+                if state_col and btype_col:
+                    s_state = df[state_col].iloc[:, 0] if isinstance(df[state_col], pd.DataFrame) else df[state_col]
+                    s_bt = df[btype_col].iloc[:, 0] if isinstance(df[btype_col], pd.DataFrame) else df[btype_col]
+                    temp_df = pd.DataFrame({'state': s_state, 'btype': s_bt, 'bldg_id': s_bldg})
+                    bt_counts = temp_df.groupby(['state', 'btype'])['bldg_id'].nunique().reset_index().values.tolist()
                     building_types = bt_counts
 
                 self.report_stats = {
@@ -1452,6 +1589,8 @@ def run_cli_tests():
     print("=============================================================")
     
     base_folder = r".\original data"
+    if not os.path.exists(base_folder) and os.path.exists(r"..\original data"):
+        base_folder = r"..\original data"
     output_dir = os.path.join(base_folder, "final")
     test_out = os.path.join(output_dir, "test_dataset.parquet")
     
@@ -1482,7 +1621,7 @@ def run_cli_tests():
 
     print("\n[STEP 2] Running dataset merging on a subset of buildings (1 building per combination)...")
     
-    # Pick a few custom ComStock and ResStock raw features to test dynamic loading
+    # Pick features including potential overlaps to verify automatic disambiguation
     selected_features = {
         'Weather': ['Dry_Bulb_Temperature_°C', 'Relative_Humidity_%'],
         'Temporal': ['hour', 'month'],
@@ -1518,22 +1657,19 @@ def run_cli_tests():
         
         # Verify columns
         print("Checking merged columns...")
-        expected_cols = [
-            'bldg_id', 'timestamp', 'elec_kwh', 'Dry_Bulb_Temperature_°C', 'Relative_Humidity_%', 'hour', 'month', 
-            'in_state_name', 'in_county_name', 'in_building_type', 'in_sector', 'in_floor_area_ft2',
-            'completed_status', 'upgrade', 'in_upgrade_name', 'weight', 'applicability',
-            'state_name', 'climate_zone_building_america'
-        ]
-        if selected_features['ComStock Metadata (Raw)']:
-            expected_cols += selected_features['ComStock Metadata (Raw)']
-        if selected_features['ResStock Metadata (Raw)']:
-            expected_cols += selected_features['ResStock Metadata (Raw)']
+        col_mapping, expected_cols = DatasetPipeline.resolve_feature_mapping(selected_features)
+        for comp_col in COMPATIBILITY_COLS:
+            if comp_col not in expected_cols:
+                expected_cols.append(comp_col)
 
         for col in expected_cols:
             if col not in df_merged.columns:
                 print(f"  ERROR: Expected column {col} missing in merged dataset.")
                 sys.exit(1)
-        print("  All expected columns present.")
+        if df_merged.columns.duplicated().any():
+            print("  ERROR: Duplicate column names detected in merged dataset!")
+            sys.exit(1)
+        print("  All expected columns present and 100% unique.")
         
     except Exception as e:
         print(f"ERROR during dataset generation: {e}")
