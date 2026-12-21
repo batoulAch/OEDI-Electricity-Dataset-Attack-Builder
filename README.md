@@ -1,179 +1,83 @@
-# OEDI Dataset Builder and Integrity Attack Injection GUI
+# OEDI Electricity Dataset and Attack Builder
 
-This repository provides a graphical user interface (GUI) to facilitate the preparation and compilation of electricity consumption datasets from the Open Energy Data Initiative (OEDI) and the generation of synthetic consumption data for integrity attack analysis.
+A graphical tool that simplifies the preparation of electricity consumption datasets from the Open Energy Data Initiative (OEDI) End-Use Load Profiles and injects labeled consumption data integrity attacks for benchmarking utility side detection methods.
 
-The GUI contains three modules:
+The tool does not create new consumption data. It helps you manage the separate OEDI files (select consumers and features, link the files through their common identifiers) and then injects configurable attacks into the prepared dataset.
 
-- **Dataset Builder:** combines consumption, weather, temporal, geographic, and building data.
-- **Attack Injection:** generates labeled synthetic attacks using nine configurable attack models.
-- **Statistics Report:** summarizes the generated dataset and attack distribution.
+This software accompanies the paper:
 
-## Available data
+> B. Achaal, M. Adda, M. Berger, and A. Awde, "Consumption Data Integrity Attacks in AMI: A Lifecycle Perspective and Experimental Detection Benchmark," submitted to IEEE Access, 2026.
 
-The included data and GUI cover only:
+## Modules
 
-- Arizona (`AZ`)
-- Maine (`ME`)
+1. **Dataset Builder.** Selects the state, building category (residential, commercial, or both), and OEDI features, then merges consumption time series, building metadata, weather observations, and geographical information into one dataset. It adds temporal variables (hour, day of week, month, weekend indicator) and exports CSV or Parquet.
+2. **Attack Injection.** Injects labeled attacks into the prepared dataset. The attack equation is separated from the injection protocol. You configure the percentage of attacked consumers, the minimum and maximum attack duration, the attack frequency, and the parameters of each attack model.
+3. **Statistics Report.** Summarizes the number of buildings, consumer categories, geographical distribution, and attack distribution, so you can verify that the dataset matches the intended configuration.
 
-Additional states and files can be downloaded from the [OEDI End-Use Load Profiles](https://data.openei.org/submissions/all).
+## Attack models
 
-## Folder structure
+Eight mathematical formulations, giving nine variants because Type 1 has a reduction and an inflation variant.
 
-```text
-project/
-├── dataset_builder_gui.py
-├── README.md
-├── requirements.txt
-└── original data/
-    ├── timeseries/
-    │   ├── AZ/
-    │   │   ├── Commercial/
-    │   │   └── Residential/
-    │   └── ME/
-    │       ├── Commercial/
-    │       └── Residential/
-    ├── weather/
-    ├── geo/   
-    ├── comstock/  
-    └── resstock/
-```
+| Type | Attack | Formulation |
+|------|--------|-------------|
+| 1-A | Fixed ratio reduction | x'(t) = a x(t), 0 < a < 1 |
+| 1-B | Fixed ratio inflation | x'(t) = a x(t), a > 1 |
+| 2 | Threshold capping | x'(t) = min(x(t), s) |
+| 3 | Constant subtraction | x'(t) = max(x(t) - s, 0) |
+| 4 | Time varying scaling | x'(t) = a(t) x(t), 0 < a(t) < 1 |
+| 5 | Scaled mean replacement | x'(t) = a(t) mean(x) |
+| 6 | Zero injection window | x'(t) = 0 for t1 < t < t2 |
+| 7 | Stuck at mean | x'(t) = mean(x) |
+| 8 | Time reversal and replay | x'(t) = x(T - t), or a shifted block |
 
-Time-series files must be stored as Parquet files under the corresponding state and building sector.
+Type 1-B supports alternative injection modes: a fixed subset of consumers, or a broader consumer population with the same total attack budget or the same per consumer frequency.
 
-Weather filenames must follow:
+## Requirements
 
-```text
-<county_id>_2018.csv
-```
-
-## Available data
-
-This repository includes the data required to run the GUI, except for a small number of large metadata files that exceed GitHub's file size limit.
-
-If a required metadata file is missing, download it from the official OEDI End-Use Load Profiles repository:
-
-https://data.openei.org/submissions/all
-
-
-├── comstock/
-│   Contains downloaded *ComStock* metadata files for commercial buildings.
-│   Large metadata files (>100 MB) are not included in this repository
-│   and must be downloaded separately from the official OEDI repository.
-
-├── resstock/
-│   Contains downloaded *ResStock* metadata files for residential buildings.
-│   Example: state=AZ/.../AZ_upgrade0.parquet
-
-├── geo/
-│   Geographic and climate zone mapping for each county, used to match
-│   weather files with ComStock/ResStock data.
-
-├── weather/
-│   Weather CSV files (one per county) used to merge environmental conditions
-│   with time series data.
-│   Example: G0400130_2018.csv
-
-├── timeseries/
-│   Contains time-series parquet files 
-│   for each building.
-
-## Installation
-
-Python 3.10 or later is required.
+- Python 3.10 or later
+- numpy, pandas, pyarrow (see `requirements.txt`)
 
 ```bash
-python -m venv .venv
 pip install -r requirements.txt
 ```
 
-Activate the environment on Windows:
+## Usage
 
-```bash
-.venv\Scripts\activate
-```
-
-Activate it on Linux or macOS:
-
-```bash
-source .venv/bin/activate
-```
-
-Tkinter is normally included with Python. On Ubuntu or Debian:
-
-```bash
-sudo apt install python3-tk
-```
-
-## Running the application
+1. Download the OEDI End-Use Load Profiles for the states you want to use. The current implementation supports Arizona and Maine. Place them as described in the folder structure of this repository (`original data/`).
+2. Start the graphical interface:
 
 ```bash
 python dataset_builder_gui.py
 ```
 
-Select the original data directory as the input folder and original data/final as the output directory.
+3. In **Dataset Builder**, select the state, building categories, and features, and export the unified dataset.
+4. In **Attack Injection**, select the exported dataset, configure the attacks, and generate the attacked dataset.
+5. Use **Statistics Report** to check the result.
 
-The Dataset Builder generates:
+The attacked dataset contains the original columns plus two label columns: `label` (normal or attacked) and `fraud_type` (the attack category of each modified sample).
 
-```text
-original data/final/final_dataset.parquet
-```
+See the `screenshots/` folder for images of the interface.
 
-or:
+## Scope
 
-```text
-original data/final/final_dataset.csv
-```
+The framework can simplify the preparation of OEDI data for other smart grid applications, such as load forecasting, demand response analysis, and building load profiling. These applications are not evaluated in the paper. The software works with offline data only and is intended for research and education.
 
-The Attack Injection module generates:
+## Data
 
-```text
-original data/final/final_dataset_with_attacks.csv
-```
+The consumption, weather, geographic, and building data come from the OEDI End-Use Load Profiles for the U.S. building stock and remain subject to the OEDI license and citation requirements. Please cite the OEDI sources when you use them: <https://data.openei.org/submissions/4520>.
 
-The attacked dataset includes `label` and `fraud_type` columns.
+## How to cite
 
-## Requirements
+If you use this software, please cite the archived version:
 
-```text
-numpy>=1.24
-pandas>=2.0
-pyarrow>=12.0
-```
+> B. Achaal, M. Adda, M. Berger, and A. Awde, "OEDI Electricity Dataset and Attack Builder," Zenodo, 2026. DOI: **TO BE ADDED**
 
-## Attack models
+When the paper is published, please also cite it. The reference will be added here. A machine readable citation is available in `CITATION.cff`.
 
-1. Fixed-ratio reduction or Inflation
-2. Threshold capping
-3. Constant subtraction
-4. Time-varying reduction
-5. Scaled-average replacement
-6. Zero-injection window
-7. Mean-consumption injection
-8. Time-reversal/replay
+## License
 
+This software is released under the MIT License. See `LICENSE`.
 
-All attacks and labels generated by the application are synthetic.
+## Contact
 
-## Data Source
-
-The complete OEDI dataset is not included in this repository. However, the provided subset is sufficient for a wide range of applications and includes data from **two regions with distinct climate conditions**.
-
-- **Total Samples (Hourly Records):** 1,699,634
-- **Total Consumers (Buildings):** 194
-  - **Commercial Buildings (ComStock):** 94
-  - **Residential Buildings (ResStock):** 100
-
-Users who require additional regions or datasets can download them from the official Open Energy Data Initiative (OEDI) repository and organize the downloaded files according to the folder structure shown above.
-
-
-
-## Ethics, Data, and Citation
-
-This software is intended for research and educational use. The Dataset Builder can be used for a wide range of electricity consumption applications by simplifying the preparation, integration, and selection of electricity consumption, weather, temporal, geographic, and building data. The Attack Injection module is intended for research on synthetic electricity consumption integrity attacks and operates only on offline datasets; it does not provide access to operational smart meters or AMI infrastructure.
-
-The datasets used by this framework are provided by the Open Energy Data Initiative (OEDI) and remain subject to the original OEDI terms and licenses. Users of these datasets should appropriately cite the corresponding OEDI data source.
-
-The software and dataset preparation framework were developed by the authors of this work. If this framework is used to prepare datasets or generate synthetic attacks for research, please cite:
-
-B. Achaal, M. Adda, M. Berger, and A. Awde,
-“Consumption Data Integrity Attacks in AMI: Taxonomy, Modeling, Evaluation, Challenges, and Future Research Directions,” under review.
+Batoul Achaal, Université du Québec à Rimouski (UQAR): batoul.achaal@uqar.ca
