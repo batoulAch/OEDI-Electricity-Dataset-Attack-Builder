@@ -30,9 +30,6 @@ Eight mathematical formulations, giving nine variants because Type 1 has a reduc
 | 7 | Stuck at mean | x'(t) = mean(x) |
 | 8 | Time reversal and replay | x'(t) = x(T - t), or a shifted block |
 
-How the attacks are applied: each attacked consumer receives one attack episode per period (day, week, or month, according to the frequency), with a random start and a random duration between the minimum and maximum, and the attack type drawn at random among the selected types. All attacks are computed from the original consumption. Type 3 reduces the subtraction to 0.20 times the previous day mean for consumers with a mean below 5 kWh. Type 4 applies the factor 1 - (base + amplitude sin(2 pi h / 24)). Type 5 applies clip(0.87 + 0.13 sin(2 pi h / 24 - pi / 4), alpha min, alpha max) to the previous day mean. Type 7 uses the previous day mean. Type 8 replaces the second half of the attack window by the reversed first half. Random choices use a fixed seed, so runs are reproducible.
-
-The Type 1-B allocation can be changed in code with the optional argument `type1b_mode` of `AttackInjector.apply_attacks`:
 
 | Value | Allocation of Type 1-B events |
 |-------|-------------------------------|
