@@ -93,11 +93,11 @@ The consumption, weather, geographic, and building data come from the OEDI End-U
 
 ## How to cite
 
-If you use this software, please cite the archived version:
+If you use this software, please cite this version:
 
-> B. Achaal, M. Adda, M. Berger, and A. Awde, "OEDI Electricity Dataset and Attack Builder," Zenodo, 2026. DOI: **TO BE ADDED**
+> B. Achaal, M. Adda, M. Berger, and A. Awde, "OEDI Electricity Dataset and Attack Builder," 2026.
 
-When the paper is published, please also cite it. The reference will be added here. A machine readable citation is available in `CITATION.cff`.
+When the paper is published, please also cite it. The reference will be added here.
 
 ## License
 
