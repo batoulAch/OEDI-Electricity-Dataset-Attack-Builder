@@ -739,7 +739,7 @@ class AttackInjector:
         log_callback(f"Attacked Consumers: {attacked_pct}%")
         log_callback(f"Attack Duration Range: [{min_period}, {max_period}] hours")
         log_callback(f"Attack Frequency: {frequency}")
-        log_callback(f"Selected Attacks: {[t for t, a in selected_attacks.items() if a]}")
+        log_callback(f"Selected Attacks: {list(selected_attacks.keys())}")
         log_callback(f"Type 1B injection mode: {type1b_mode}")
 
         # 1. Read input dataset
@@ -985,7 +985,7 @@ class OEDIDatasetGUI:
 
         ttk.Button(left_frame, text="Scan & Reload Available Features", command=self.refresh_workspace_scan).pack(fill='x', padx=5, pady=5)
 
-        self.btn_generate = ttk.Button(left_frame, text="Prepare Unified Dataset", command=self.start_generation_thread)
+        self.btn_generate = ttk.Button(left_frame, text="Generate Unified Dataset", command=self.start_generation_thread)
         self.btn_generate.pack(fill='x', padx=5, pady=10)
 
         progress_frame = ttk.LabelFrame(left_frame, text="Execution Status")
@@ -1136,10 +1136,10 @@ class OEDIDatasetGUI:
 
         # Attacked pct
         ttk.Label(param_frame, text="% of consumers to attack:").grid(row=0, column=0, sticky='w', padx=5, pady=5)
-        self.attack_pct_var = tk.DoubleVar(value=10.0)
+        self.attack_pct_var = tk.DoubleVar(value=30.0)
         self.attack_pct_scale = ttk.Scale(param_frame, from_=0, to=100, variable=self.attack_pct_var, orient='horizontal')
         self.attack_pct_scale.grid(row=0, column=1, padx=5, pady=5, sticky='we')
-        self.attack_pct_lbl = ttk.Label(param_frame, text="10.0 %")
+        self.attack_pct_lbl = ttk.Label(param_frame, text="30.0 %")
         self.attack_pct_lbl.grid(row=0, column=2, padx=5, pady=5)
         
         def update_pct_lbl(*args):
@@ -1148,27 +1148,18 @@ class OEDIDatasetGUI:
 
         # Min/Max Period
         ttk.Label(param_frame, text="Min continuous duration (hours):").grid(row=1, column=0, sticky='w', padx=5, pady=5)
-        self.min_period_var = tk.IntVar(value=1)
+        self.min_period_var = tk.IntVar(value=24)
         ttk.Entry(param_frame, textvariable=self.min_period_var, width=10).grid(row=1, column=1, sticky='w', padx=5, pady=5)
 
         ttk.Label(param_frame, text="Max continuous duration (hours):").grid(row=2, column=0, sticky='w', padx=5, pady=5)
-        self.max_period_var = tk.IntVar(value=12)
+        self.max_period_var = tk.IntVar(value=168)
         ttk.Entry(param_frame, textvariable=self.max_period_var, width=10).grid(row=2, column=1, sticky='w', padx=5, pady=5)
 
         # Frequency
         ttk.Label(param_frame, text="Attack frequency cycle:").grid(row=3, column=0, sticky='w', padx=5, pady=5)
-        self.freq_var = tk.StringVar(value="Daily")
+        self.freq_var = tk.StringVar(value="Weekly")
         freq_menu = ttk.Combobox(param_frame, textvariable=self.freq_var, values=["Daily", "Weekly", "Monthly"], state="readonly", width=12)
         freq_menu.grid(row=3, column=1, sticky='w', padx=5, pady=5)
-
-        # Type 1B injection mode (cohort versus population wide allocation)
-        ttk.Label(param_frame, text="Type 1B injection mode:").grid(row=4, column=0, sticky='w', padx=5, pady=5)
-        self.mode_var = tk.StringVar(value="Mode 1: restricted cohort")
-        mode_menu = ttk.Combobox(param_frame, textvariable=self.mode_var, state="readonly", width=38,
-                                 values=["Mode 1: restricted cohort",
-                                         "Mode 2: population wide, fixed budget",
-                                         "Mode 3: population wide, same frequency"])
-        mode_menu.grid(row=4, column=1, columnspan=2, sticky='w', padx=5, pady=5)
 
         self.btn_apply_attacks = ttk.Button(left_frame, text="Apply Fraud Attacks", command=self.start_attack_thread)
         self.btn_apply_attacks.pack(fill='x', padx=5, pady=10)
@@ -1211,7 +1202,7 @@ class OEDIDatasetGUI:
         self.attack_selection['Type 1A: Multiplicative reduction'] = tk.BooleanVar(value=True)
         ttk.Checkbutton(t1a_frame, text="Type 1A: Multiplicative reduction", variable=self.attack_selection['Type 1A: Multiplicative reduction']).grid(row=0, column=0, sticky='w')
         ttk.Label(t1a_frame, text="Ratio (alpha < 1):").grid(row=1, column=0, sticky='e', padx=15)
-        self.t1a_ratio_var = tk.DoubleVar(value=0.85)
+        self.t1a_ratio_var = tk.DoubleVar(value=0.7)
         ttk.Entry(t1a_frame, textvariable=self.t1a_ratio_var, width=8).grid(row=1, column=1, sticky='w')
 
         # 2. Type 1B: Multiplicative inflation
@@ -1238,7 +1229,7 @@ class OEDIDatasetGUI:
         self.attack_selection['Type 3: Constant subtraction'] = tk.BooleanVar(value=True)
         ttk.Checkbutton(t3_frame, text="Type 3: Constant subtraction", variable=self.attack_selection['Type 3: Constant subtraction']).grid(row=0, column=0, sticky='w')
         ttk.Label(t3_frame, text="Subtract (kWh):").grid(row=1, column=0, sticky='e', padx=15)
-        self.t3_kwh_var = tk.DoubleVar(value=1.5)
+        self.t3_kwh_var = tk.DoubleVar(value=2.0)
         ttk.Entry(t3_frame, textvariable=self.t3_kwh_var, width=8).grid(row=1, column=1, sticky='w')
 
         # 4. Type 4
@@ -1247,12 +1238,12 @@ class OEDIDatasetGUI:
         self.attack_selection['Type 4: Time-varying reduction'] = tk.BooleanVar(value=True)
         ttk.Checkbutton(t4_frame, text="Type 4: Time-varying reduction", variable=self.attack_selection['Type 4: Time-varying reduction']).grid(row=0, column=0, columnspan=4, sticky='w')
         ttk.Label(t4_frame, text="Base factor:").grid(row=1, column=0, sticky='e', padx=10)
-        self.t4_base_var = tk.DoubleVar(value=0.175)
+        self.t4_base_var = tk.DoubleVar(value=0.18)
         ttk.Entry(t4_frame, textvariable=self.t4_base_var, width=6).grid(row=1, column=1, sticky='w')
         ttk.Label(t4_frame, text="Amp factor:").grid(row=1, column=2, sticky='e', padx=10)
-        self.t4_amp_var = tk.DoubleVar(value=0.075)
+        self.t4_amp_var = tk.DoubleVar(value=0.08)
         ttk.Entry(t4_frame, textvariable=self.t4_amp_var, width=6).grid(row=1, column=3, sticky='w')
-        ttk.Label(t4_frame, text="(Diurnal reduction between 10% and 25%)", font=('Segoe UI', 8, 'italic')).grid(row=2, column=0, columnspan=4, sticky='w', padx=15)
+        ttk.Label(t4_frame, text="(Calibrated diurnal reduction: 10% to 26%)", font=('Segoe UI', 8, 'italic')).grid(row=2, column=0, columnspan=4, sticky='w', padx=15)
 
         # 5. Type 5
         t5_frame = ttk.Frame(scrollable_frame_att, padding=5)
@@ -1265,7 +1256,7 @@ class OEDIDatasetGUI:
         ttk.Label(t5_frame, text="Alpha Max:").grid(row=1, column=2, sticky='e', padx=10)
         self.t5_alpha_max_var = tk.DoubleVar(value=1.0)
         ttk.Entry(t5_frame, textvariable=self.t5_alpha_max_var, width=6).grid(row=1, column=3, sticky='w')
-        ttk.Label(t5_frame, text="(Hourly sinusoidal factor bounded in [0.74, 1.0], applied to the previous day mean)", font=('Segoe UI', 8, 'italic')).grid(row=2, column=0, columnspan=4, sticky='w', padx=15)
+        ttk.Label(t5_frame, text="(Dynamic sinusoidal scaling strictly bounded in [0.74, 1.0] * mean)", font=('Segoe UI', 8, 'italic')).grid(row=2, column=0, columnspan=4, sticky='w', padx=15)
 
         # 6. Type 6
         t6_frame = ttk.Frame(scrollable_frame_att, padding=5)
@@ -1419,7 +1410,7 @@ class OEDIDatasetGUI:
                 )
                 update_status("Completed successfully.")
                 self.root.after(0, lambda: self.attack_input_file.set(output_file))
-                self.root.after(0, lambda: messagebox.showinfo("Success", "Dataset prepared successfully!"))
+                self.root.after(0, lambda: messagebox.showinfo("Success", "Dataset generated successfully!"))
             except Exception as e:
                 update_status("Error encountered.")
                 self.root.after(0, lambda: messagebox.showerror("Pipeline Error", str(e)))
@@ -1450,9 +1441,6 @@ class OEDIDatasetGUI:
         if not any(selected_attacks.values()):
             messagebox.showerror("Error", "Please check at least one fraud model attack type.")
             return
-
-        mode_map = {'Mode 1': 'mode1', 'Mode 2': 'mode2', 'Mode 3': 'mode3'}
-        type1b_mode = mode_map.get(self.mode_var.get()[:6], 'mode1')
 
         attack_params = {
             'Type 1A: Multiplicative reduction': {'ratio': self.t1a_ratio_var.get()},
@@ -1490,8 +1478,7 @@ class OEDIDatasetGUI:
                     selected_attacks=selected_attacks,
                     attack_params=attack_params,
                     log_callback=log_writer,
-                    progress_callback=update_progress,
-                    type1b_mode=type1b_mode
+                    progress_callback=update_progress
                 )
                 update_status("Injection successful.")
                 
@@ -1769,10 +1756,10 @@ def run_cli_tests():
     }
     
     attack_params = {
-        'Type 1A: Multiplicative reduction': {'ratio': 0.85},
+        'Type 1A: Multiplicative reduction': {'ratio': 0.7},
         'Type 1B: Multiplicative inflation': {'ratio': 1.2},
         'Type 3: Constant subtraction': {'kwh': 1.5},
-        'Type 4: Time-varying reduction': {'base': 0.175, 'amp': 0.075},
+        'Type 4: Time-varying reduction': {'base': 0.18, 'amp': 0.08},
         'Type 5: Scaled-average replacement': {'alpha_min': 0.74, 'alpha_max': 1.0}
     }
 
