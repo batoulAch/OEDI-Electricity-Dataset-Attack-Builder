@@ -30,7 +30,7 @@ Eight mathematical formulations, giving nine variants because Type 1 has a reduc
 | 7 | Stuck at mean | x'(t) = mean(x) |
 | 8 | Time reversal and replay | x'(t) = x(T - t), or a shifted block |
 
-Default parameters (the values used in the paper): attacked consumers 10%, attack duration 1 to 12 consecutive hours, daily frequency (one attack episode per attacked consumer per day, with the attack type drawn at random among the selected types), Type 1-A ratio 0.85, Type 1-B ratio 1.2, Type 2 threshold at the 80th percentile of the consumer's consumption, Type 3 subtraction of 1.5 kWh (reduced to 0.20 times the previous day mean for consumers with a mean below 5 kWh), Type 4 factor 0.825 - 0.075 sin(2 pi h / 24), Type 5 factor clip(0.87 + 0.13 sin(2 pi h / 24 - pi / 4), 0.74, 1.0) applied to the previous day mean, Type 7 constant equal to the previous day mean, and Type 8 replacing the second half of the attack window by the reversed first half. Random choices use a fixed seed, so runs are reproducible.
+
 
 Type 1-B supports three injection modes, selectable in the interface:
 
