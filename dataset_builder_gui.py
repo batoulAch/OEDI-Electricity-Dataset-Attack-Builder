@@ -667,15 +667,80 @@ class DatasetPipeline:
         return final_df
 
 class AttackInjector:
+    TYPE_1B = 'Type 1B: Multiplicative inflation'
+
     @staticmethod
-    def apply_attacks(input_file, attacked_pct, min_period, max_period, frequency, selected_attacks, attack_params, log_callback, progress_callback):
-        """Applies fraud injection algorithms to the dataset."""
+    def _previous_day_mean(orig, t_s, fallback):
+        """Causal mean of the original hourly values of the 24 hours preceding t_s.
+        The fallback (whole series mean) is used only when no history exists yet."""
+        if t_s > 0:
+            m = orig[max(0, t_s - 24):t_s].mean()
+            if m > 0:
+                return m
+        return fallback
+
+    @staticmethod
+    def _attacked_window(attack_type, orig, t_s, t_e, hours, params):
+        """Returns the attacked values for orig[t_s:t_e], or None if the window stays unchanged.
+        All attacks are computed from the ORIGINAL consumption of the consumer."""
+        normal = orig[t_s:t_e]
+        series_mean = orig.mean()
+        prev_mean = AttackInjector._previous_day_mean(orig, t_s, series_mean)
+
+        if attack_type == 'Type 1A: Multiplicative reduction':
+            return normal * params.get('ratio', 0.85)
+        if attack_type == AttackInjector.TYPE_1B:
+            return normal * params.get('ratio', 1.2)
+        if attack_type == 'Type 2: Threshold capping':
+            theta = np.percentile(orig, params.get('percentile', 80))
+            return np.minimum(normal, theta)
+        if attack_type == 'Type 3: Constant subtraction':
+            s = params.get('kwh', 1.5)
+            if series_mean < 5.0:                      # low load consumers
+                s = min(s, 0.20 * prev_mean)
+            return np.maximum(0.0, normal - s)
+        if attack_type == 'Type 4: Time-varying reduction':
+            gamma = params.get('base', 0.175) + params.get('amp', 0.075) * np.sin(2 * np.pi * hours[t_s:t_e] / 24.0)
+            return normal * (1.0 - gamma)
+        if attack_type == 'Type 5: Scaled-average replacement':
+            a_min = params.get('alpha_min', 0.74)
+            a_max = params.get('alpha_max', 1.0)
+            mid, amp = (a_max + a_min) / 2.0, (a_max - a_min) / 2.0
+            alpha_t = np.clip(mid + amp * np.sin(2 * np.pi * hours[t_s:t_e] / 24.0 - np.pi / 4.0), a_min, a_max)
+            return alpha_t * prev_mean
+        if attack_type == 'Type 6: Zero-injection window':
+            return np.zeros_like(normal)
+        if attack_type == 'Type 7: Mean-consumption injection':
+            return np.full_like(normal, prev_mean)
+        if attack_type == 'Type 8: Time-reversal / replay':
+            # second half of the window replaced by the reversed sequence of its first half
+            n = len(normal)
+            m = n // 2
+            if m == 0:
+                return None
+            out = normal.copy()
+            out[n - m:] = normal[:m][::-1]
+            return out
+        return None
+
+    @staticmethod
+    def apply_attacks(input_file, attacked_pct, min_period, max_period, frequency, selected_attacks,
+                      attack_params, log_callback, progress_callback, type1b_mode='mode1'):
+        """Applies fraud injection algorithms to the dataset.
+
+        type1b_mode controls how Type 1B (inflation) events are allocated:
+          'mode1': restricted cohort (same consumers as the other attacks)
+          'mode2': population wide, fixed budget (same number of Type 1B events as mode1)
+          'mode3': population wide, mode1 per consumer frequency applied to every consumer
+        The other attack formulations are identical in the three modes.
+        """
         log_callback("Starting Attack Injection Pipeline...")
         log_callback(f"Input File: {input_file}")
         log_callback(f"Attacked Consumers: {attacked_pct}%")
         log_callback(f"Attack Duration Range: [{min_period}, {max_period}] hours")
         log_callback(f"Attack Frequency: {frequency}")
-        log_callback(f"Selected Attacks: {list(selected_attacks.keys())}")
+        log_callback(f"Selected Attacks: {[t for t, a in selected_attacks.items() if a]}")
+        log_callback(f"Type 1B injection mode: {type1b_mode}")
 
         # 1. Read input dataset
         log_callback("Reading dataset...")
@@ -683,7 +748,7 @@ class AttackInjector:
             df = pd.read_parquet(input_file)
         else:
             df = pd.read_csv(input_file, low_memory=False)
-            df['timestamp'] = pd.to_datetime(df['timestamp'])
+        df['timestamp'] = pd.to_datetime(df['timestamp'])
 
         # Guarantee unique column names
         if df.columns.duplicated().any():
@@ -691,19 +756,20 @@ class AttackInjector:
 
         log_callback(f"Dataset shape: {df.shape}")
 
-        df['label'] = 'normal'
-        df['fraud_type'] = 'none'
+        min_period = max(1, int(min_period))
+        max_period = max(min_period, int(max_period))
 
         bldg_ids = df['bldg_id'].unique()
         num_buildings = len(bldg_ids)
-        num_attacked = int(np.ceil((attacked_pct / 100.0) * num_buildings))
+        num_attacked = int(round((attacked_pct / 100.0) * num_buildings))
+        if attacked_pct > 0:
+            num_attacked = max(1, num_attacked)
         log_callback(f"Selecting {num_attacked} out of {num_buildings} consumers for attack injection.")
 
         np.random.seed(42)  # For reproducibility
-        attacked_bldgs = np.random.choice(bldg_ids, size=num_attacked, replace=False)
-        attacked_set = set(attacked_bldgs)
+        attacked_set = set(np.random.choice(bldg_ids, size=num_attacked, replace=False))
 
-        # Define block size based on frequency
+        # Block size = period in which each attacked consumer receives one attack episode
         if frequency == 'Daily':
             block_size = 24
         elif frequency == 'Weekly':
@@ -711,102 +777,101 @@ class AttackInjector:
         else:  # Monthly
             block_size = 730
 
-        processed_chunks = []
         active_attacks = [t for t, active in selected_attacks.items() if active]
+        k = len(active_attacks)
+        defer_1b = (AttackInjector.TYPE_1B in active_attacks) and type1b_mode in ('mode2', 'mode3')
+        n_1b_budget = 0  # number of Type 1B events drawn for the cohort (mode1 budget)
 
+        chunks = []
         for idx, bldg_id in enumerate(bldg_ids):
             if (idx + 1) % 10 == 0 or idx == 0 or idx == num_buildings - 1:
                 log_callback(f"Injecting attacks into building {idx+1}/{num_buildings} (ID: {bldg_id})...")
-            progress_callback((idx + 1) / num_buildings)
+            progress_callback(0.8 * (idx + 1) / num_buildings)
 
-            bldg_df = df[df['bldg_id'] == bldg_id].copy().sort_values('timestamp')
+            bldg_df = df[df['bldg_id'] == bldg_id].sort_values('timestamp').reset_index(drop=True)
             n_rows = len(bldg_df)
+            orig = bldg_df['elec_kwh'].to_numpy(dtype=float).copy()
+            chunk = {
+                'df': bldg_df,
+                'n': n_rows,
+                'orig': orig,
+                'elec': orig.copy(),
+                'hours': bldg_df['timestamp'].dt.hour.to_numpy(),
+                'label': np.full(n_rows, 'normal', dtype=object),
+                'ftype': np.full(n_rows, 'none', dtype=object),
+            }
+            chunks.append(chunk)
 
-            if n_rows > 0:
+            if n_rows > 0 and bldg_id in attacked_set and k > 0:
                 num_blocks = int(np.ceil(n_rows / block_size))
-                blocks_to_attack = []  # list of tuples (block_index, attack_type)
-
-                if bldg_id in attacked_set and len(active_attacks) > 0:
-                    # Malicious consumer: attack blocks using selected active attacks
-                    for b in range(num_blocks):
-                        atk_type = np.random.choice(active_attacks)
-                        blocks_to_attack.append((b, atk_type))
-
-                for b, attack_type in blocks_to_attack:
+                for b in range(num_blocks):
+                    attack_type = np.random.choice(active_attacks)
                     block_start = b * block_size
                     block_end = min((b + 1) * block_size, n_rows)
-                    if block_start >= n_rows:
-                        continue
-
                     t_s = np.random.randint(block_start, block_end)
-                    duration = np.random.randint(0, max_period + 1)
+                    duration = np.random.randint(min_period, max_period + 1)
                     t_e = min(t_s + duration, n_rows)
 
-                    if t_s < t_e and duration > 0:
-                        params = attack_params.get(attack_type, {})
-                        normal_values = bldg_df.iloc[t_s:t_e]['elec_kwh'].values
-                        attacked_values = normal_values.copy()
+                    if attack_type == AttackInjector.TYPE_1B:
+                        n_1b_budget += 1
+                        if defer_1b:
+                            continue  # reallocated below according to the selected mode
 
-                        if attack_type == 'Type 1A: Multiplicative reduction':
-                            ratio = params.get('ratio', 0.7)
-                            attacked_values = normal_values * ratio
-                        elif attack_type == 'Type 1B: Multiplicative inflation':
-                            ratio = params.get('ratio', 1.2)
-                            attacked_values = normal_values * ratio
-                        elif attack_type == 'Type 2: Threshold capping':
-                            pct = params.get('percentile', 80)
-                            theta = np.percentile(bldg_df['elec_kwh'], pct)
-                            attacked_values = np.minimum(normal_values, theta)
-                        elif attack_type == 'Type 3: Constant subtraction':
-                            kwh = params.get('kwh', 2.0)
-                            attacked_values = np.maximum(0, normal_values - kwh)
-                        elif attack_type == 'Type 4: Time-varying reduction':
-                            hours_of_day = pd.to_datetime(bldg_df.iloc[t_s:t_e]['timestamp']).dt.hour.values
-                            base_val = params.get('base', 0.18)
-                            amp_val = params.get('amp', 0.08)
-                            gamma = base_val + amp_val * np.sin(2 * np.pi * hours_of_day / 24.0)
-                            attacked_values = normal_values * (1.0 - gamma)
-                        elif attack_type == 'Type 5: Scaled-average replacement':
-                            alpha_min = params.get('alpha_min', 0.74)
-                            alpha_max = params.get('alpha_max', 1.0)
-                            # Causal baseline mean: historical load preceding attack window to avoid future lookahead
-                            if t_s > 0:
-                                hist_slice = bldg_df.iloc[max(0, t_s - 168):t_s]['elec_kwh']
-                                mean_val = hist_slice.mean() if (len(hist_slice) > 0 and hist_slice.mean() > 0) else bldg_df['elec_kwh'].mean()
-                            else:
-                                mean_val = bldg_df['elec_kwh'].mean()
+                    attacked = AttackInjector._attacked_window(
+                        attack_type, orig, t_s, t_e, chunk['hours'], attack_params.get(attack_type, {}))
+                    if attacked is None:
+                        continue
+                    chunk['elec'][t_s:t_e] = attacked
+                    chunk['label'][t_s:t_e] = 'fraud'
+                    chunk['ftype'][t_s:t_e] = attack_type
 
-                            n_win = len(normal_values)
-                            if n_win <= 1:
-                                attacked_values = np.ones_like(normal_values) * (alpha_min * mean_val)
-                            else:
-                                t_steps = np.linspace(0, 2 * np.pi, n_win, endpoint=False)
-                                mid = (alpha_max + alpha_min) / 2.0
-                                amp = (alpha_max - alpha_min) / 2.0
-                                alpha_t = mid + amp * np.sin(t_steps - np.pi / 4.0)
-                                alpha_t = np.clip(alpha_t, alpha_min, alpha_max)
-                                attacked_values = alpha_t * mean_val
-                        elif attack_type == 'Type 6: Zero-injection window':
-                            attacked_values = np.zeros_like(normal_values)
-                        elif attack_type == 'Type 7: Mean-consumption injection':
-                            mean_val = bldg_df['elec_kwh'].mean()
-                            attacked_values = np.ones_like(normal_values) * mean_val
-                        elif attack_type == 'Type 8: Time-reversal / replay':
-                            attacked_values = normal_values[::-1]
+        # Population wide allocation of Type 1B events (modes 2 and 3)
+        if defer_1b:
+            rs = np.random.RandomState(43)
+            all_blocks = [(ci, b) for ci, c in enumerate(chunks)
+                          for b in range(int(np.ceil(c['n'] / block_size)))]
+            if type1b_mode == 'mode2':
+                n_events = min(n_1b_budget, len(all_blocks))
+                picked = rs.choice(len(all_blocks), size=n_events, replace=False)
+                chosen = [all_blocks[i] for i in picked]
+            else:  # mode3
+                draws = rs.random_sample(len(all_blocks))
+                chosen = [blk for blk, d in zip(all_blocks, draws) if d < 1.0 / k]
+            log_callback(f"Type 1B events: {len(chosen)} (mode 1 budget: {n_1b_budget}).")
 
-                        bldg_df.iloc[t_s:t_e, bldg_df.columns.get_loc('elec_kwh')] = attacked_values
-                        bldg_df.iloc[t_s:t_e, bldg_df.columns.get_loc('label')] = 'fraud'
-                        bldg_df.iloc[t_s:t_e, bldg_df.columns.get_loc('fraud_type')] = attack_type
-
-            processed_chunks.append(bldg_df)
+            params_1b = attack_params.get(AttackInjector.TYPE_1B, {})
+            for ci, b in chosen:
+                c = chunks[ci]
+                block_start = b * block_size
+                block_end = min((b + 1) * block_size, c['n'])
+                t_s = rs.randint(block_start, block_end)
+                t_e = min(t_s + rs.randint(min_period, max_period + 1), c['n'])
+                rows = np.arange(t_s, t_e)
+                rows = rows[c['label'][rows] == 'normal']  # never overwrite other attacks
+                if len(rows) == 0:
+                    continue
+                c['elec'][rows] = c['orig'][rows] * params_1b.get('ratio', 1.2)
+                c['label'][rows] = 'fraud'
+                c['ftype'][rows] = AttackInjector.TYPE_1B
+        else:
+            log_callback(f"Type 1B events: {n_1b_budget}.")
 
         log_callback("Combining attacked datasets...")
+        processed_chunks = []
+        for c in chunks:
+            out = c['df']
+            out['elec_kwh'] = c['elec']
+            out['label'] = c['label']
+            out['fraud_type'] = c['ftype']
+            processed_chunks.append(out)
+        progress_callback(0.9)
         attacked_df = pd.concat(processed_chunks, ignore_index=True)
-        
+
         out_dir = os.path.dirname(input_file)
         out_file = os.path.join(out_dir, "final_dataset_with_attacks.csv")
         log_callback(f"Saving attacked dataset of shape {attacked_df.shape} to {out_file}...")
         attacked_df.to_csv(out_file, index=False)
+        progress_callback(1.0)
         log_callback(f"Success! Attacked dataset generated at: {out_file}")
         return out_file
 
@@ -920,7 +985,7 @@ class OEDIDatasetGUI:
 
         ttk.Button(left_frame, text="Scan & Reload Available Features", command=self.refresh_workspace_scan).pack(fill='x', padx=5, pady=5)
 
-        self.btn_generate = ttk.Button(left_frame, text="Generate Unified Dataset", command=self.start_generation_thread)
+        self.btn_generate = ttk.Button(left_frame, text="Prepare Unified Dataset", command=self.start_generation_thread)
         self.btn_generate.pack(fill='x', padx=5, pady=10)
 
         progress_frame = ttk.LabelFrame(left_frame, text="Execution Status")
@@ -1071,10 +1136,10 @@ class OEDIDatasetGUI:
 
         # Attacked pct
         ttk.Label(param_frame, text="% of consumers to attack:").grid(row=0, column=0, sticky='w', padx=5, pady=5)
-        self.attack_pct_var = tk.DoubleVar(value=30.0)
+        self.attack_pct_var = tk.DoubleVar(value=10.0)
         self.attack_pct_scale = ttk.Scale(param_frame, from_=0, to=100, variable=self.attack_pct_var, orient='horizontal')
         self.attack_pct_scale.grid(row=0, column=1, padx=5, pady=5, sticky='we')
-        self.attack_pct_lbl = ttk.Label(param_frame, text="30.0 %")
+        self.attack_pct_lbl = ttk.Label(param_frame, text="10.0 %")
         self.attack_pct_lbl.grid(row=0, column=2, padx=5, pady=5)
         
         def update_pct_lbl(*args):
@@ -1083,18 +1148,27 @@ class OEDIDatasetGUI:
 
         # Min/Max Period
         ttk.Label(param_frame, text="Min continuous duration (hours):").grid(row=1, column=0, sticky='w', padx=5, pady=5)
-        self.min_period_var = tk.IntVar(value=24)
+        self.min_period_var = tk.IntVar(value=1)
         ttk.Entry(param_frame, textvariable=self.min_period_var, width=10).grid(row=1, column=1, sticky='w', padx=5, pady=5)
 
         ttk.Label(param_frame, text="Max continuous duration (hours):").grid(row=2, column=0, sticky='w', padx=5, pady=5)
-        self.max_period_var = tk.IntVar(value=168)
+        self.max_period_var = tk.IntVar(value=12)
         ttk.Entry(param_frame, textvariable=self.max_period_var, width=10).grid(row=2, column=1, sticky='w', padx=5, pady=5)
 
         # Frequency
         ttk.Label(param_frame, text="Attack frequency cycle:").grid(row=3, column=0, sticky='w', padx=5, pady=5)
-        self.freq_var = tk.StringVar(value="Weekly")
+        self.freq_var = tk.StringVar(value="Daily")
         freq_menu = ttk.Combobox(param_frame, textvariable=self.freq_var, values=["Daily", "Weekly", "Monthly"], state="readonly", width=12)
         freq_menu.grid(row=3, column=1, sticky='w', padx=5, pady=5)
+
+        # Type 1B injection mode (cohort versus population wide allocation)
+        ttk.Label(param_frame, text="Type 1B injection mode:").grid(row=4, column=0, sticky='w', padx=5, pady=5)
+        self.mode_var = tk.StringVar(value="Mode 1: restricted cohort")
+        mode_menu = ttk.Combobox(param_frame, textvariable=self.mode_var, state="readonly", width=38,
+                                 values=["Mode 1: restricted cohort",
+                                         "Mode 2: population wide, fixed budget",
+                                         "Mode 3: population wide, same frequency"])
+        mode_menu.grid(row=4, column=1, columnspan=2, sticky='w', padx=5, pady=5)
 
         self.btn_apply_attacks = ttk.Button(left_frame, text="Apply Fraud Attacks", command=self.start_attack_thread)
         self.btn_apply_attacks.pack(fill='x', padx=5, pady=10)
@@ -1137,7 +1211,7 @@ class OEDIDatasetGUI:
         self.attack_selection['Type 1A: Multiplicative reduction'] = tk.BooleanVar(value=True)
         ttk.Checkbutton(t1a_frame, text="Type 1A: Multiplicative reduction", variable=self.attack_selection['Type 1A: Multiplicative reduction']).grid(row=0, column=0, sticky='w')
         ttk.Label(t1a_frame, text="Ratio (alpha < 1):").grid(row=1, column=0, sticky='e', padx=15)
-        self.t1a_ratio_var = tk.DoubleVar(value=0.7)
+        self.t1a_ratio_var = tk.DoubleVar(value=0.85)
         ttk.Entry(t1a_frame, textvariable=self.t1a_ratio_var, width=8).grid(row=1, column=1, sticky='w')
 
         # 2. Type 1B: Multiplicative inflation
@@ -1164,7 +1238,7 @@ class OEDIDatasetGUI:
         self.attack_selection['Type 3: Constant subtraction'] = tk.BooleanVar(value=True)
         ttk.Checkbutton(t3_frame, text="Type 3: Constant subtraction", variable=self.attack_selection['Type 3: Constant subtraction']).grid(row=0, column=0, sticky='w')
         ttk.Label(t3_frame, text="Subtract (kWh):").grid(row=1, column=0, sticky='e', padx=15)
-        self.t3_kwh_var = tk.DoubleVar(value=2.0)
+        self.t3_kwh_var = tk.DoubleVar(value=1.5)
         ttk.Entry(t3_frame, textvariable=self.t3_kwh_var, width=8).grid(row=1, column=1, sticky='w')
 
         # 4. Type 4
@@ -1173,12 +1247,12 @@ class OEDIDatasetGUI:
         self.attack_selection['Type 4: Time-varying reduction'] = tk.BooleanVar(value=True)
         ttk.Checkbutton(t4_frame, text="Type 4: Time-varying reduction", variable=self.attack_selection['Type 4: Time-varying reduction']).grid(row=0, column=0, columnspan=4, sticky='w')
         ttk.Label(t4_frame, text="Base factor:").grid(row=1, column=0, sticky='e', padx=10)
-        self.t4_base_var = tk.DoubleVar(value=0.18)
+        self.t4_base_var = tk.DoubleVar(value=0.175)
         ttk.Entry(t4_frame, textvariable=self.t4_base_var, width=6).grid(row=1, column=1, sticky='w')
         ttk.Label(t4_frame, text="Amp factor:").grid(row=1, column=2, sticky='e', padx=10)
-        self.t4_amp_var = tk.DoubleVar(value=0.08)
+        self.t4_amp_var = tk.DoubleVar(value=0.075)
         ttk.Entry(t4_frame, textvariable=self.t4_amp_var, width=6).grid(row=1, column=3, sticky='w')
-        ttk.Label(t4_frame, text="(Calibrated diurnal reduction: 10% to 26%)", font=('Segoe UI', 8, 'italic')).grid(row=2, column=0, columnspan=4, sticky='w', padx=15)
+        ttk.Label(t4_frame, text="(Diurnal reduction between 10% and 25%)", font=('Segoe UI', 8, 'italic')).grid(row=2, column=0, columnspan=4, sticky='w', padx=15)
 
         # 5. Type 5
         t5_frame = ttk.Frame(scrollable_frame_att, padding=5)
@@ -1191,7 +1265,7 @@ class OEDIDatasetGUI:
         ttk.Label(t5_frame, text="Alpha Max:").grid(row=1, column=2, sticky='e', padx=10)
         self.t5_alpha_max_var = tk.DoubleVar(value=1.0)
         ttk.Entry(t5_frame, textvariable=self.t5_alpha_max_var, width=6).grid(row=1, column=3, sticky='w')
-        ttk.Label(t5_frame, text="(Dynamic sinusoidal scaling strictly bounded in [0.74, 1.0] * mean)", font=('Segoe UI', 8, 'italic')).grid(row=2, column=0, columnspan=4, sticky='w', padx=15)
+        ttk.Label(t5_frame, text="(Hourly sinusoidal factor bounded in [0.74, 1.0], applied to the previous day mean)", font=('Segoe UI', 8, 'italic')).grid(row=2, column=0, columnspan=4, sticky='w', padx=15)
 
         # 6. Type 6
         t6_frame = ttk.Frame(scrollable_frame_att, padding=5)
@@ -1345,7 +1419,7 @@ class OEDIDatasetGUI:
                 )
                 update_status("Completed successfully.")
                 self.root.after(0, lambda: self.attack_input_file.set(output_file))
-                self.root.after(0, lambda: messagebox.showinfo("Success", "Dataset generated successfully!"))
+                self.root.after(0, lambda: messagebox.showinfo("Success", "Dataset prepared successfully!"))
             except Exception as e:
                 update_status("Error encountered.")
                 self.root.after(0, lambda: messagebox.showerror("Pipeline Error", str(e)))
@@ -1376,6 +1450,9 @@ class OEDIDatasetGUI:
         if not any(selected_attacks.values()):
             messagebox.showerror("Error", "Please check at least one fraud model attack type.")
             return
+
+        mode_map = {'Mode 1': 'mode1', 'Mode 2': 'mode2', 'Mode 3': 'mode3'}
+        type1b_mode = mode_map.get(self.mode_var.get()[:6], 'mode1')
 
         attack_params = {
             'Type 1A: Multiplicative reduction': {'ratio': self.t1a_ratio_var.get()},
@@ -1413,7 +1490,8 @@ class OEDIDatasetGUI:
                     selected_attacks=selected_attacks,
                     attack_params=attack_params,
                     log_callback=log_writer,
-                    progress_callback=update_progress
+                    progress_callback=update_progress,
+                    type1b_mode=type1b_mode
                 )
                 update_status("Injection successful.")
                 
@@ -1691,10 +1769,10 @@ def run_cli_tests():
     }
     
     attack_params = {
-        'Type 1A: Multiplicative reduction': {'ratio': 0.7},
+        'Type 1A: Multiplicative reduction': {'ratio': 0.85},
         'Type 1B: Multiplicative inflation': {'ratio': 1.2},
         'Type 3: Constant subtraction': {'kwh': 1.5},
-        'Type 4: Time-varying reduction': {'base': 0.18, 'amp': 0.08},
+        'Type 4: Time-varying reduction': {'base': 0.175, 'amp': 0.075},
         'Type 5: Scaled-average replacement': {'alpha_min': 0.74, 'alpha_max': 1.0}
     }
 
