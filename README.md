@@ -30,7 +30,17 @@ Eight mathematical formulations, giving nine variants because Type 1 has a reduc
 | 7 | Stuck at mean | x'(t) = mean(x) |
 | 8 | Time reversal and replay | x'(t) = x(T - t), or a shifted block |
 
-Type 1-B supports alternative injection modes: a fixed subset of consumers, or a broader consumer population with the same total attack budget or the same per consumer frequency.
+Default parameters (the values used in the paper): attacked consumers 10%, attack duration 1 to 12 consecutive hours, daily frequency (one attack episode per attacked consumer per day, with the attack type drawn at random among the selected types), Type 1-A ratio 0.85, Type 1-B ratio 1.2, Type 2 threshold at the 80th percentile of the consumer's consumption, Type 3 subtraction of 1.5 kWh (reduced to 0.20 times the previous day mean for consumers with a mean below 5 kWh), Type 4 factor 0.825 - 0.075 sin(2 pi h / 24), Type 5 factor clip(0.87 + 0.13 sin(2 pi h / 24 - pi / 4), 0.74, 1.0) applied to the previous day mean, Type 7 constant equal to the previous day mean, and Type 8 replacing the second half of the attack window by the reversed first half. Random choices use a fixed seed, so runs are reproducible.
+
+Type 1-B supports three injection modes, selectable in the interface:
+
+| Mode | Allocation of Type 1-B events |
+|------|-------------------------------|
+| Mode 1 | Restricted cohort: the same consumers as the other attacks (default). |
+| Mode 2 | Population wide, fixed budget: the same number of events as Mode 1, spread over all consumers. |
+| Mode 3 | Population wide, same frequency: the Mode 1 per consumer frequency applied to every consumer. |
+
+The other attack formulations are identical in the three modes.
 
 ## Requirements
 
@@ -43,7 +53,17 @@ pip install -r requirements.txt
 
 ## Usage
 
-1. Download the OEDI End-Use Load Profiles for the states you want to use. The current implementation supports Arizona and Maine. Place them as described in the folder structure of this repository (`original data/`).
+1. Download the OEDI End-Use Load Profiles for the states you want to use. The current implementation supports Arizona and Maine. Place them in `original data/` with this structure:
+
+```
+original data/
+  timeseries/<state>/Commercial/*.parquet
+  timeseries/<state>/Residential/*.parquet
+  comstock/metadata/basic/csv/state=<state>/<county>/*upgrade0*.csv.gz
+  resstock/metadata/by_state/full/parquet/state=<state>/<state>_upgrade0.parquet
+  weather/<county>_2018.csv
+  geo/spatial_tract_lookup_table_publish_v8 1.csv
+```
 2. Start the graphical interface:
 
 ```bash
@@ -51,12 +71,20 @@ python dataset_builder_gui.py
 ```
 
 3. In **Dataset Builder**, select the state, building categories, and features, and export the unified dataset.
-4. In **Attack Injection**, select the exported dataset, configure the attacks, and generate the attacked dataset.
+4. In **Attack Injection**, select the exported dataset, configure the attacks (percentage of consumers, duration, frequency, attack parameters, Type 1-B mode), and inject them.
 5. Use **Statistics Report** to check the result.
 
-The attacked dataset contains the original columns plus two label columns: `label` (normal or attacked) and `fraud_type` (the attack category of each modified sample).
+The attacked dataset is saved as `final_dataset_with_attacks.csv` next to the input file. It contains the original columns plus two label columns: `label` (`normal` or `fraud`) and `fraud_type` (`none` or the name of the attack applied to the sample).
 
 See the `screenshots/` folder for images of the interface.
+
+A quick command line check on a small subset of the files is available with:
+
+```bash
+python dataset_builder_gui.py --test
+```
+
+On some Linux systems, `tkinter` must be installed separately (for example `sudo apt install python3-tk`).
 
 ## Scope
 
