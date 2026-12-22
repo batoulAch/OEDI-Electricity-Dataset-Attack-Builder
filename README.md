@@ -6,7 +6,7 @@ The tool does not create new consumption data. It helps you manage the separate 
 
 This software accompanies the paper:
 
-> B. Achaal, M. Adda, M. Berger, and A. Awde, "Consumption Data Integrity Attacks in AMI: A Lifecycle Perspective and Experimental Detection Benchmark," submitted to IEEE Access, 2026.
+> B. Achaal, M. Adda, M. Berger, and A. Awde, "Consumption Data Integrity Attacks in AMI: A Lifecycle Perspective and Experimental Detection Benchmark," submitted
 
 ## Modules
 
